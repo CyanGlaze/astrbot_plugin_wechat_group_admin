@@ -119,10 +119,11 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
       <button class="ghost" id="chAdd">＋ 添加规则</button>
       <button id="chSave">保存全部</button></div>
     <div class="tbl-wrap"><table id="chTable"><thead><tr>
-      <th>启用</th><th>群</th><th>标题内容(0.行)</th><th>第一个人(1.行)</th>
+      <th>启用</th><th>群</th><th>标题</th><th>首条内容</th>
+      <th>示例(可选)</th><th>附加文字(可选)</th>
       <th>时间</th><th>重复</th><th>星期(仅每周)</th><th></th>
     </tr></thead><tbody></tbody></table></div>
-    <p class="hint">发出的固定格式：「📋 接龙功能测试：」+「0. 标题内容」+「1. 第一个人」（实测必须 0./1. 两行才显示「参与接龙」入口）；每天/一次无需勾选星期。</p>
+    <p class="hint">发微信原生接龙卡片：标题 + 首条内容必填；示例填「姓名 - 备注」这类提示行，附加文字是接龙下方补充说明。客户端不支持时自动回退文本引子。每天/一次无需勾选星期。</p>
   </section>
 
   <!-- 退群监控 -->
@@ -378,6 +379,8 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
           '<option value="">选择群…</option>' + groupOptionsHTML(r.group_id) + "</select></td>" +
         '<td><input type="text" data-i="' + i + '" data-f="topic" value="' + esc(r.topic) + '" style="min-width:110px"></td>' +
         '<td><input type="text" data-i="' + i + '" data-f="first_item" value="' + esc(r.first_item) + '" style="min-width:110px"></td>' +
+        '<td><input type="text" data-i="' + i + '" data-f="example" value="' + esc(r.example || "") + '" placeholder="姓名 - 备注" style="min-width:110px"></td>' +
+        '<td><input type="text" data-i="' + i + '" data-f="extra" value="' + esc(r.extra || "") + '" style="min-width:110px"></td>' +
         '<td><input type="text" data-i="' + i + '" data-f="time" value="' + esc(r.time) + '" style="width:90px"></td>' +
         '<td><select data-i="' + i + '" data-f="repeat">' +
           ["daily", "weekly", "once"].map(function (v) {
@@ -386,7 +389,7 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
           }).join("") + "</select></td>" +
         "<td>" + wd + "</td>" +
         '<td><button class="mini danger" data-del="' + i + '">删</button></td></tr>';
-    }).join("") || '<tr><td colspan="8" class="hint">暂无规则，点「添加规则」。</td></tr>';
+    }).join("") || '<tr><td colspan="10" class="hint">暂无规则，点「添加规则」。</td></tr>';
     bindChTable();
   }
   function bindChTable() {
@@ -412,7 +415,7 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
   }
   $("#chAdd").onclick = function () {
     chRules.push({ __template_key: "chain_starter", enabled: true, group_id: "",
-      topic: "", first_item: "", time: "", repeat: "daily", note: "" });
+      topic: "", first_item: "", example: "", extra: "", time: "", repeat: "daily", note: "" });
     renderCh();
   };
   $("#chSave").onclick = async function () {

@@ -143,7 +143,7 @@ def _parse_dow(expr: Optional[str]) -> Set[int]:
     "astrbot_plugin_wechat_group_admin",
     "青璃",
     "微信群管理：面板化定时@/发起官方接龙、命令双向同步、群设置变更（wechat_agent 适配器）",
-    "1.7.1",
+    "1.7.2",
     "https://github.com/AstrBotDevs/AstrBot",
 )
 class WechatGroupAdmin(Star):
@@ -436,7 +436,8 @@ class WechatGroupAdmin(Star):
                     continue
                 self._fired.add(fk)
                 await self._send_chain_starter(
-                    rule["group_id"], rule["topic"], rule.get("first_item", "")
+                    rule["group_id"], rule["topic"], rule.get("first_item", ""),
+                    rule.get("example", ""), rule.get("extra", ""),
                 )
                 if rule.get("repeat") == "once":
                     await self._disable_chain_rule_once(rule)
@@ -573,6 +574,8 @@ class WechatGroupAdmin(Star):
                 out.append({
                     "id": f"{i}_{j}", "group_id": gid, "topic": topic,
                     "first_item": str(r.get("first_item") or "").strip(),
+                    "example": str(r.get("example") or "").strip(),
+                    "extra": str(r.get("extra") or "").strip(),
                     "hour": h, "minute": m, "day_of_week": dow or dow_expr,
                     "repeat": str(r.get("repeat") or "daily").lower(),
                 })
@@ -624,16 +627,66 @@ class WechatGroupAdmin(Star):
         first = str(first_item or "").strip() or "报名"
         return f"📋 接龙功能测试：\n0. {title}\n1. {first}"
 
+    async def _send_group_note(self, gid: str, title: str, first_item: str = "",
+                               example: str = "", extra: str = "") -> bool:
+        """发真正接龙卡片（daemon group_note，type=49/app=53）。失败返回 False 由调用方回退文本。"""
+        client = self.client
+        req = getattr(client, "_request", None)
+        prefix = getattr(client, "prefix", "")
+        if not (req and prefix):
+            return False
+        payload = {
+            "kind": "group_note",
+            "threadId": gid,
+            "title": str(title or "接龙").strip()[:200],
+            "text": str(first_item or "报名").strip()[:500],
+        }
+        if example:
+            payload["format"] = str(example).strip()[:200]
+        if extra:
+            payload["extra"] = str(extra).strip()[:500]
+        key = f"wxga-gn-{uuid.uuid4().hex}"
+        try:
+            value = await req("POST", f"{prefix}/sends", json=payload,
+                              headers={"Idempotency-Key": key})
+            if not isinstance(value, dict) or value.get("error"):
+                return False
+            send_id = value.get("id")
+            # 轮询终态（最多 ~10s），accepted/失败都明确化
+            for _ in range(10):
+                state = value.get("state")
+                if state in ("accepted", "failed", "cancelled"):
+                    break
+                if not send_id:
+                    break
+                await asyncio.sleep(1)
+                value = await req("GET", f"{prefix}/sends/{send_id}")
+                if not isinstance(value, dict):
+                    return False
+            if value.get("state") == "accepted":
+                logger.info(f"[群管] 已发起真接龙卡片 -> 群 {gid}：{title}")
+                return True
+            logger.warning(f"[群管] group_note 发送未成功：state={value.get('state')} "
+                           f"error={value.get('errorCode')}")
+        except Exception as e:
+            logger.debug(f"[群管] group_note 发送失败({gid})：{e}")
+        return False
+
     async def _send_chain_starter(self, gid: str, topic: str,
-                                  first_item: str = "") -> bool:
-        """只发出接龙引子文本，不监听、不统计、不参与接龙。"""
+                                  first_item: str = "",
+                                  example: str = "", extra: str = "") -> bool:
+        """发起接龙：优先真接龙卡片（group_note），失败回退旧文本引子（兼容老 daemon）。"""
         gid = self._normalize_gid(gid)
         if not gid:
             return False
+        # 真接龙：标题用 topic（不再套白名单词），首条用 first_item
+        if await self._send_group_note(gid, topic, first_item, example, extra):
+            return True
+        # 回退：旧文本 hack（📋 接龙功能测试：\n0.\n1.）
         text = self._chain_starter_text(topic, first_item)
         ok = await self._send_plain(gid, text)
         if ok:
-            logger.info(f"[群管] 已发起接龙引子 -> 群 {gid}：{topic}")
+            logger.info(f"[群管] 已发起接龙引子(文本回退) -> 群 {gid}：{topic}")
         return ok
 
     async def _send_plain(self, gid: str, text: str) -> bool:
@@ -1118,7 +1171,7 @@ class WechatGroupAdmin(Star):
     async def menu(self, event: AstrMessageEvent):
         """查看微信群管理插件所有指令"""
         yield event.plain_result(
-            "🛠 微信群管理 v1.7.1（仅管理员）\n"
+            "🛠 微信群管理 v1.7.2（仅管理员）\n"
             "【插件管理面板 = 唯一数据源】\n"
             "· ⏰ 定时艾特规则 / 📋 自动发起接龙 / 👥 监控群 / 📇 已发现的群\n"
             "  命令添加的任务会自动回写到面板，可在面板里改/删\n"
@@ -1168,10 +1221,9 @@ class WechatGroupAdmin(Star):
         raw = " ".join(toks).strip()
         if not raw:
             yield event.plain_result(
-                "用法：/发起接龙 [群id] <标题内容> [| 第一个人]\n"
-                "例：/发起接龙 双十接龙 | 太华红豆糕\n"
-                "机器人固定发「📋 接龙功能测试：\\n0. 标题内容\\n1. 第一个人」\n"
-                "（标题为实测白名单词，自定义标题放 0. 行；LF 换行、末尾不换行）\n"
+                "用法：/发起接龙 [群id] <标题> [| 第一个人]\n"
+                "例：/发起接龙 双十报名 | 太华红豆糕\n"
+                "发真正接龙卡片（微信原生接龙）；不支持时回退文本引子。\n"
                 "不带群id = 当前群；成员点「参与接龙」自行接龙。"
             )
             return
@@ -1189,8 +1241,8 @@ class WechatGroupAdmin(Star):
         ok = await self._send_chain_starter(gid, topic, first)
         if ok:
             yield event.plain_result(
-                f"✅ 已发起接龙引子：{topic}\n"
-                f"群：{gid}\n内容：{self._chain_starter_text(topic, first)!r}\n"
+                f"✅ 已发起接龙：{topic}\n"
+                f"群：{gid}\n首条：{first or '报名'}\n"
                 "成员在微信里点「参与接龙」即可；机器人不参与、不统计。"
             )
         else:
