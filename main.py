@@ -634,6 +634,8 @@ class WechatGroupAdmin(Star):
         req = getattr(client, "_request", None)
         prefix = getattr(client, "prefix", "")
         if not (req and prefix):
+            logger.warning(f"[群管] group_note 不可用：客户端无底层请求能力（类型 "
+                           f"{type(client).__name__}），回退文本引子。")
             return False
         payload = {
             "kind": "group_note",
@@ -667,9 +669,9 @@ class WechatGroupAdmin(Star):
                 logger.info(f"[群管] 已发起真接龙卡片 -> 群 {gid}：{title}")
                 return True
             logger.warning(f"[群管] group_note 发送未成功：state={value.get('state')} "
-                           f"error={value.get('errorCode')}")
+                           f"error={value.get('errorCode')}；回退文本引子")
         except Exception as e:
-            logger.debug(f"[群管] group_note 发送失败({gid})：{e}")
+            logger.warning(f"[群管] group_note 发送失败({gid})：{e}；回退文本引子")
         return False
 
     async def _send_chain_starter(self, gid: str, topic: str,
@@ -682,11 +684,22 @@ class WechatGroupAdmin(Star):
         # 真接龙：标题用 topic（不再套白名单词），首条用 first_item
         if await self._send_group_note(gid, topic, first_item, example, extra):
             return True
+        # 客户端可能僵死（daemon 重启过）：主动重捕一次再试，仍失败才回退文本
+        try:
+            if self._try_capture_client():
+                logger.info("[群管] 已重新捕获客户端，重试真接龙。")
+                if await self._send_group_note(gid, topic, first_item, example, extra):
+                    return True
+        except Exception as e:
+            logger.debug(f"[群管] 重捕客户端重试接龙失败：{e}")
         # 回退：旧文本 hack（📋 接龙功能测试：\n0.\n1.）
         text = self._chain_starter_text(topic, first_item)
         ok = await self._send_plain(gid, text)
         if ok:
-            logger.info(f"[群管] 已发起接龙引子(文本回退) -> 群 {gid}：{topic}")
+            logger.warning(
+                f"[群管] ⚠️ 接龙以【文本引子】发出（非真接龙卡片）-> 群 {gid}：{topic}；"
+                "检查 daemon 是否在线、账号是否匹配。"
+            )
         return ok
 
     async def _send_plain(self, gid: str, text: str) -> bool:
