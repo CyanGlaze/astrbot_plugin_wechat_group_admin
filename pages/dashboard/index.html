@@ -124,6 +124,14 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
       <th>时间</th><th>重复</th><th>星期(仅每周)</th><th></th>
     </tr></thead><tbody></tbody></table></div>
     <p class="hint">发微信原生接龙卡片：标题 + 首条内容必填；示例填「姓名 - 备注」这类提示行，附加文字是接龙下方补充说明。客户端不支持时自动回退文本引子。每天/一次无需勾选星期。</p>
+    <h3>立即测试</h3>
+    <div class="row">
+      <select id="ctGroup" style="max-width:260px"><option value="">选择群…</option></select>
+      <input type="text" id="ctTopic" placeholder="标题" style="max-width:150px" value="接龙测试">
+      <input type="text" id="ctFirst" placeholder="首条内容" style="max-width:150px" value="报名">
+      <button class="ghost" id="ctSend">🧪 发送测试接龙</button>
+    </div>
+    <p class="hint" id="ctResult">点发送后，群里应出现<strong>原生接龙卡片</strong>（不是 📋 文本）。日志会写明是真接龙还是回退。</p>
   </section>
 
   <!-- 退群监控 -->
@@ -426,6 +434,29 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
     toast(r && r.ok !== false ? "已保存并生效" : "保存失败");
     loadOverview();
   };
+  $("#ctSend").onclick = async function () {
+    var gid = normGid($("#ctGroup").value);
+    if (!gid) { toast("请先选择群"); return; }
+    var btn = $("#ctSend"); btn.disabled = true; btn.textContent = "发送中…";
+    try {
+      var r = await apiPost("chain_test", {
+        group: gid, topic: $("#ctTopic").value, first: $("#ctFirst").value,
+      });
+      if (r && r.ok) {
+        $("#ctResult").innerHTML = "✅ 已发送到 " + esc(gid) + "：" + esc(r.topic) +
+          "。请到群里确认是<strong>原生接龙卡片</strong>；若显示 📋 文本则为回退，看日志原因。";
+        toast("测试接龙已发送");
+      } else {
+        $("#ctResult").textContent = "❌ 发送失败：" +
+          ((r && (r.error || r.last_send_error)) || "未知原因");
+        toast("测试接龙失败");
+      }
+    } catch (e) {
+      $("#ctResult").textContent = "❌ 请求失败：" + e.message;
+    } finally {
+      btn.disabled = false; btn.textContent = "🧪 发送测试接龙";
+    }
+  };
 
   // ---------- 退群监控 ----------
   function renderMon() {
@@ -531,6 +562,7 @@ input:focus, textarea:focus, select:focus { outline: 1px solid var(--accent); }
     atRules = OV.at_schedules || [];
     chRules = OV.chain_starters || [];
     renderOverview(); renderAt(); renderCh(); renderMon(); renderSet();
+    $("#ctGroup").innerHTML = '<option value="">选择群…</option>' + groupOptionsHTML("");
   }
   $$("#tabs button").forEach(function (btn) {
     btn.onclick = function () {

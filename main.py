@@ -50,6 +50,7 @@ KV_SCHEDULES = "wxga_schedules"
 KV_NOTIFY = "wxga_notify_group"
 KV_GROUPS = "wxga_groups"
 KV_EVENTS = "wxga_events"
+KV_SNAPSHOTS = "wxga_snapshots"
 
 _RE_TIME_ONLY = re.compile(r"^(\d{1,2}):(\d{2})$")
 _RE_TIME_DOW = re.compile(r"^([\w,\-]+)\s+(\d{1,2}):(\d{2})$")
@@ -143,7 +144,7 @@ def _parse_dow(expr: Optional[str]) -> Set[int]:
     "astrbot_plugin_wechat_group_admin",
     "青璃",
     "微信群管理：面板化定时@/发起官方接龙、命令双向同步、群设置变更（wechat_agent 适配器）",
-    "1.7.2",
+    "1.7.3",
     "https://github.com/AstrBotDevs/AstrBot",
 )
 class WechatGroupAdmin(Star):
@@ -186,6 +187,26 @@ class WechatGroupAdmin(Star):
             o = {}
             self.config["options"] = o
         return o
+
+    def _ensure_default_opts(self):
+        """补齐关键默认键，防止 WebUI 整份保存或旧配置导致键丢失（如 poll_interval_sec）。"""
+        defaults = {
+            "enable": True,
+            "poll_interval_sec": 10,
+            "poll_interval_min": 1,
+            "leave_template": DEFAULT_LEAVE_TEMPLATE,
+            "join_template": DEFAULT_JOIN_TEMPLATE,
+            "notify_group": "",
+            "monitored_groups": [],
+            "group_options": [],
+            "at_schedules": [],
+            "chain_starters": [],
+            "require_confirm": True,
+            "confirm_ttl_sec": 60,
+            "mutation_wait_sec": 30,
+        }
+        for k, v in defaults.items():
+            self._opts.setdefault(k, v)
 
     @staticmethod
     def _normalize_gid(value) -> str:
@@ -337,6 +358,21 @@ class WechatGroupAdmin(Star):
                 return True
         return False
 
+    def _healthy_client(self):
+        """返回可用客户端；失效（daemon 重启导致 session 关闭）时重捕一次。
+
+        统一入口，避免各处 `self.client is None` 判断遗漏僵死 client。
+        """
+        client = self.client
+        if client is not None:
+            closed = getattr(client, "closed", None)
+            if closed is not True:
+                return client
+            logger.warning("[群管] 客户端会话已关闭，尝试重新捕获。")
+            self.client = None
+        self._try_capture_client()
+        return self.client
+
     async def _async_init(self):
         try:
             # 注意：AstrBot 4.x 的 get_kv_data(key, default) 中 default 是必填位置参数。
@@ -345,10 +381,24 @@ class WechatGroupAdmin(Star):
             saved_events = (await self.get_kv_data(KV_EVENTS, [])) or []
             if isinstance(saved_events, list):
                 self._events.extend(saved_events[-500:])
+            saved_snaps = (await self.get_kv_data(KV_SNAPSHOTS, {})) or {}
+            if isinstance(saved_snaps, dict):
+                for gid, snap in saved_snaps.items():
+                    if not isinstance(snap, dict):
+                        continue
+                    if isinstance(snap.get("members"), dict):
+                        self.snapshots[gid] = snap["members"]
+                    if isinstance(snap.get("wxnames"), dict):
+                        self.snapshots_wx[gid] = snap["wxnames"]
+                    if snap.get("source"):
+                        self.snapshot_source[gid] = str(snap["source"])
+                if saved_snaps:
+                    logger.info(f"[群管] 已加载 {len(saved_snaps)} 个群的成员快照（重载不丢基线）。")
         except Exception as e:
             logger.warning(f"[群管] 读取 KV 失败：{e}")
             self.groups = {}
         await self._migrate_kv_to_config()
+        self._ensure_default_opts()
         self._load_state_from_config()
         self._try_capture_client()
         self._loop_task = asyncio.create_task(self._loop())
@@ -370,6 +420,7 @@ class WechatGroupAdmin(Star):
         self._pending.clear()
         try:
             await self.put_kv_data(KV_GROUPS, self.groups)
+            await self._save_snapshots()
         except Exception as e:
             logger.warning(f"[群管] 卸载时保存状态失败：{e}")
         logger.info("[群管] 已停止后台调度循环。")
@@ -630,7 +681,7 @@ class WechatGroupAdmin(Star):
     async def _send_group_note(self, gid: str, title: str, first_item: str = "",
                                example: str = "", extra: str = "") -> bool:
         """发真正接龙卡片（daemon group_note，type=49/app=53）。失败返回 False 由调用方回退文本。"""
-        client = self.client
+        client = self._healthy_client()
         req = getattr(client, "_request", None)
         prefix = getattr(client, "prefix", "")
         if not (req and prefix):
@@ -691,7 +742,7 @@ class WechatGroupAdmin(Star):
                 if await self._send_group_note(gid, topic, first_item, example, extra):
                     return True
         except Exception as e:
-            logger.debug(f"[群管] 重捕客户端重试接龙失败：{e}")
+            logger.warning(f"[群管] 重捕客户端重试接龙失败：{e}")
         # 回退：旧文本 hack（📋 接龙功能测试：\n0.\n1.）
         text = self._chain_starter_text(topic, first_item)
         ok = await self._send_plain(gid, text)
@@ -786,9 +837,9 @@ class WechatGroupAdmin(Star):
           - wechat_native：只有 group_members(thread, limit=, cursor=) -> dict{items,nextCursor}；
             limit 必填(<=50)，无 group_lookup，需翻页，并过滤 deleted。
         """
-        if self.client is None:
+        client = self._healthy_client()
+        if client is None:
             return {}, {}, ""
-        client = self.client
         names: Dict[str, str] = {}
         wxnames: Dict[str, str] = {}
 
@@ -809,7 +860,7 @@ class WechatGroupAdmin(Star):
             try:
                 absorb(self._member_items(await lookup(thread_id)))
             except Exception as e:
-                logger.debug(f"[群管] group_lookup 拉取失败({thread_id})：{e}")
+                logger.warning(f"[群管] group_lookup 拉取失败({thread_id})：{e}")
         else:
             req = getattr(client, "_request", None)
             prefix = getattr(client, "prefix", "")
@@ -819,7 +870,7 @@ class WechatGroupAdmin(Star):
                     data = await req("GET", f"{prefix}/groups/{_q(str(thread_id), safe='')}/lookup")
                     absorb(self._member_items(data))
                 except Exception as e:
-                    logger.debug(f"[群管] lookup 拉取失败({thread_id})：{e}")
+                    logger.warning(f"[群管] lookup 拉取失败({thread_id})：{e}")
         if names:
             return names, wxnames, "group_lookup"
 
@@ -835,10 +886,10 @@ class WechatGroupAdmin(Star):
                     try:
                         absorb(self._member_items(await members_fn(thread_id)))
                     except Exception as e:
-                        logger.debug(f"[群管] group_members 拉取失败({thread_id})：{e}")
+                        logger.warning(f"[群管] group_members 拉取失败({thread_id})：{e}")
                     break
                 except Exception as e:
-                    logger.debug(f"[群管] group_members(native) 拉取失败({thread_id})：{e}")
+                    logger.warning(f"[群管] group_members(native) 拉取失败({thread_id})：{e}")
                     break
                 items = self._member_items(data)
                 absorb(items)
@@ -851,9 +902,9 @@ class WechatGroupAdmin(Star):
         return {}, {}, ""
 
     async def _poll_once(self):
-        if self.client is None:
+        if self._healthy_client() is None:
             if not self._warned_no_client:
-                logger.warning("[群管] 尚未捕获 wechat_agent 客户端，退群监控暂不可用（请先在群里发一条消息）。")
+                logger.warning("[群管] 尚未捕获微信客户端，退群监控暂不可用（请先在群里发一条消息）。")
                 self._warned_no_client = True
             return
         self._warned_no_client = False
@@ -890,6 +941,7 @@ class WechatGroupAdmin(Star):
                 self.snapshots_wx[gid] = wxnames
                 self.snapshot_source[gid] = source
                 self._pending_diff.pop(gid, None)
+                await self._save_snapshots()
                 logger.info(f"[群管] 群 {gid} 建立成员基线：{len(curr)} 人（来源 {source}）")
                 continue
 
@@ -901,6 +953,7 @@ class WechatGroupAdmin(Star):
                 self.snapshots[gid] = curr
                 self.snapshots_wx[gid] = wxnames
                 self.snapshot_source[gid] = source
+                await self._save_snapshots()
                 continue
 
             pend = self._pending_diff.get(gid) or {}
@@ -936,6 +989,7 @@ class WechatGroupAdmin(Star):
             self.snapshots_wx[gid] = wxnames
             self.snapshot_source[gid] = source
             self._pending_diff.pop(gid, None)
+            await self._save_snapshots()
 
     # ===================================================================
     # WebUI 管理页面（views/dashboard）后端 API
@@ -957,6 +1011,20 @@ class WechatGroupAdmin(Star):
         "mutation_wait_sec": {"type": "int", "min": 3, "max": 120},
     }
 
+    async def _save_snapshots(self):
+        """持久化成员快照到 KV：重载后不清基线，避免重启期间的变动被吞。"""
+        try:
+            data = {}
+            for gid in set(self.snapshots) | set(self.snapshots_wx) | set(self.snapshot_source):
+                data[gid] = {
+                    "members": self.snapshots.get(gid, {}),
+                    "wxnames": self.snapshots_wx.get(gid, {}),
+                    "source": self.snapshot_source.get(gid, ""),
+                }
+            await self.put_kv_data(KV_SNAPSHOTS, data)
+        except Exception as e:
+            logger.warning(f"[群管] 快照持久化失败：{e}")
+
     async def _record_event(self, gid: str, gname: str, etype: str, nick: str, wxid: str):
         """记录退群/入群事件，供管理页展示；同步持久化到 KV，重启不丢。"""
         self._events.append({
@@ -970,7 +1038,7 @@ class WechatGroupAdmin(Star):
         try:
             await self.put_kv_data(KV_EVENTS, list(self._events))
         except Exception as e:
-            logger.debug(f"[群管] 事件持久化失败：{e}")
+            logger.warning(f"[群管] 事件持久化失败：{e}")
 
     def _register_web_apis(self):
         """给 views/dashboard 管理页注册后端 API（前端经 bridge apiGet/apiPost 调用）。"""
@@ -981,6 +1049,7 @@ class WechatGroupAdmin(Star):
             self.context.register_web_api(f"{p}/save", self.web_save, ["POST"], "群管-保存配置")
             self.context.register_web_api(f"{p}/rebuild", self.web_rebuild, ["POST"], "群管-重建成员基线")
             self.context.register_web_api(f"{p}/refresh_groups", self.web_refresh_groups, ["POST"], "群管-从微信刷新群列表")
+            self.context.register_web_api(f"{p}/chain_test", self.web_chain_test, ["POST"], "群管-立即测试接龙")
         except Exception as e:
             logger.warning(f"[群管] 注册 Web API 失败（不影响其它功能）：{e}")
 
@@ -1024,7 +1093,7 @@ class WechatGroupAdmin(Star):
             try:
                 await self._refresh_group_names()   # 面板打开时自动补群名（5 分钟节流）
             except Exception as e:
-                logger.debug(f"[群管] 自动刷新群列表失败：{e}")
+                logger.warning(f"[群管] 自动刷新群列表失败：{e}")
         monitor = []
         for g in self._monitored_from_config():
             snap = self.snapshots.get(g) or {}
@@ -1096,6 +1165,7 @@ class WechatGroupAdmin(Star):
             self._opts[key] = bool(value)
         else:
             self._opts[key] = str(value or "")
+        self._ensure_default_opts()
         ok = await self._save_config()
         self._load_state_from_config()
         return json_response({"ok": ok, "key": key})
@@ -1110,6 +1180,7 @@ class WechatGroupAdmin(Star):
         self.snapshots_wx.pop(gid, None)
         self.snapshot_source.pop(gid, None)
         self._pending_diff.pop(gid, None)
+        await self._save_snapshots()
         logger.info(f"[群管] 已清除群 {gid} 的成员基线，下一轮轮询重建。")
         return json_response({"ok": True, "group": gid})
 
@@ -1123,6 +1194,27 @@ class WechatGroupAdmin(Star):
             "count": n,
             "groups": [{"gid": k, "name": (v or {}).get("name") or ""}
                        for k, v in self.groups.items()],
+        })
+
+    async def web_chain_test(self):
+        """POST 立即向指定群发一条接龙，用于验证真接龙是否可用。"""
+        body = await web_request.json(default={}) or {}
+        gid = self._normalize_gid(body.get("group") or "")
+        topic = str(body.get("topic") or "").strip() or "接龙测试"
+        first = str(body.get("first") or "").strip() or "报名"
+        if not gid:
+            return json_response({"error": "请选择群"}, status_code=400)
+        # 记录发送前的 KV 事件数，便于判断是否真的发出
+        ok = await self._send_chain_starter(
+            gid, topic, first,
+            str(body.get("example") or ""), str(body.get("extra") or ""),
+        )
+        return json_response({
+            "ok": ok,
+            "group": gid,
+            "topic": topic,
+            "last_send_error": self._last_send_error,
+            "hint": "成功时群里应出现原生接龙卡片（type=49/app=53）；若显示 📋 文本则为回退。",
         })
 
     # ===================================================================
@@ -1184,7 +1276,7 @@ class WechatGroupAdmin(Star):
     async def menu(self, event: AstrMessageEvent):
         """查看微信群管理插件所有指令"""
         yield event.plain_result(
-            "🛠 微信群管理 v1.7.2（仅管理员）\n"
+            "🛠 微信群管理 v1.7.3（仅管理员）\n"
             "【插件管理面板 = 唯一数据源】\n"
             "· ⏰ 定时艾特规则 / 📋 自动发起接龙 / 👥 监控群 / 📇 已发现的群\n"
             "  命令添加的任务会自动回写到面板，可在面板里改/删\n"
@@ -1352,7 +1444,9 @@ class WechatGroupAdmin(Star):
             self._opts["monitored_groups"] = mons
             await self._save_config()
             self.snapshots.pop(gid, None)
+            self.snapshots_wx.pop(gid, None)
             self.snapshot_source.pop(gid, None)
+            await self._save_snapshots()
             self._load_state_from_config()
         yield event.plain_result(f"🗑 已取消监控：{gid}（已同步配置面板）")
 
